@@ -14,6 +14,7 @@ Record invoices, track payments, review explainable matching suggestions, confir
 ![Flask](https://img.shields.io/badge/Flask-3.1-333333?logo=flask&logoColor=white)
 ![Database](https://img.shields.io/badge/Database-SQLite%20%7C%20MySQL-4479A1?logo=mysql&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue)
+[![ReconDesk CI](https://github.com/yusufthecoder474/ReconDesk-Final/actions/workflows/ci.yml/badge.svg)](https://github.com/yusufthecoder474/ReconDesk-Final/actions/workflows/ci.yml)
 
 **[Features](#features) · [Screenshots](#application-screenshots) · [Installation](#run-locally-without-docker) · [Testing](#testing-and-verified-results) · [Architecture](#system-architecture)**
 
@@ -198,6 +199,31 @@ The matching process uses deterministic rules and explanation codes. It is not a
 
 Ambiguous and unmatched payments require human investigation.
 
+## SaaS connector layer
+
+ReconDesk can pull invoices and payments from an external API into
+its database, so reconciliation runs on extracted data. The
+connector is a `connectors/` package built around an abstract
+`BaseConnector` (authenticate, fetch page, extract, map, sync),
+with Basic / Bearer / API-key auth from environment variables,
+cursor pagination, 429 + `Retry-After` handling with exponential
+backoff and jitter, an incremental sync cursor stored per
+connector, idempotent upserts on a unique `(source, external_id)`,
+and a database lease so two simultaneous syncs cannot corrupt
+data. The concrete connector talks to a deterministic local mock
+server (`connectors/mock_server.py`) — no real Stripe key or
+account is needed, and the mock can be swapped for Stripe test
+mode by changing the base URL, auth, and mapping. Full design,
+auth (including how OAuth 2.0 would plug in), and measured
+benchmarks: [docs/CONNECTORS.md](docs/CONNECTORS.md).
+
+```bash
+MOCK_API_TOKEN=mock-test-token python -m connectors.mock_server
+# in another shell, with USE_SQLITE=1 and the MOCK_CONNECTOR_* vars set:
+python manage.py sync_connector mock --full   # first run
+python manage.py sync_connector mock          # later runs: incremental only
+```
+
 ## Run locally without Docker
 
 ### Requirements
@@ -289,31 +315,36 @@ $env:MATCHER_SHARED_TOKEN="local-demo-token"
 .\.venv\Scripts\python.exe -m pytest -q -rs
 ```
 
-### Observed results
+### Verified results (November 5, 2026)
 
-| Check | Result |
+| Check | Verified result |
 |---|---|
-| Python dependencies | Installed successfully |
-| Django system checks | Passed |
-| SQLite migrations | Passed |
-| Django web server | Running on port 8081 |
-| Flask matching service | Integrated successfully |
-| Invoice and payment creation | Demonstrated |
-| Single payment allocation | Demonstrated |
-| Multiple payments against one invoice | Demonstrated |
-| CSV reporting | Arithmetic verified |
-| Automated tests | 43 passed, 0 failed, 1 skipped |
-| MySQL/InnoDB concurrency | Not yet verified |
-| GitHub Actions execution | Not yet verified |
-| Production deployment | Not performed |
+| Windows 11 / Python 3.12 / SQLite | Django and Flask started without Docker; login, invoice creation, payment recording and reconciliation demonstrated |
+| Local Pytest | **43 passed, 1 skipped, 0 failed** (MySQL-only lock test skipped) |
+| GitHub Actions SQLite job | **43 passed, 1 deselected**; Ruff, Django checks and migrations passed |
+| GitHub Actions MySQL 8.4 job | **44 passed, 0 failed**; includes InnoDB-specific concurrency test |
+| Financial reconciliation / CSV | Four synthetic invoices: ₹14,300 invoiced, ₹6,000 allocated, ₹8,300 outstanding |
+| GitHub Actions pipeline | **Both jobs passed** on commit `755547df` |
+| Production deployment and security review | Not performed |
 
-### Why one test was skipped
+**[Inspect successful CI run #2](https://github.com/yusufthecoder474/ReconDesk-Final/actions/runs/42074401700)** · [CI workflow](.github/workflows/ci.yml)
 
-The skipped test requires MySQL/InnoDB row-level locking.
+The SQLite suite deliberately excludes the MySQL-only concurrency test because SQLite does not implement equivalent `SELECT FOR UPDATE` locking. That test **passed under MySQL 8.4 on GitHub Actions**. CI results validate the tested scenarios, not production readiness or performance at scale.
 
-SQLite does not provide equivalent `SELECT FOR UPDATE` behavior, so the test cannot be verified using the local SQLite setup.
+### Connector layer — verified 18 November 2026 (this VM, SQLite)
 
-The MySQL-specific test should be executed against MySQL 8.4.
+| Check | Measured result |
+|---|---|
+| Pytest, SQLite | **74 passed, 2 deselected** (the 2 MySQL-only tests: allocation concurrency + connector concurrency) — was 43 passed before the connector work; 73 before the 19 Nov bulk_create fix |
+| Connector tests | 25 unit (mocked HTTP, incl. the bulk_create-no-PKs regression test) + 6 mock-server integration + 1 MySQL concurrency test, all new |
+| Full mock sync | 200 records created (100 invoices + 100 payments, 10 customers); incremental re-run fetched 0; `--full` re-run created 0, skipped 200 (idempotent) |
+| Benchmark, 1,000 records | Per-row 1.348 s / 3,522 queries; bulk 0.114 s / 34 queries — **11.8× faster** (re-run 19 Nov 2026 after the MySQL bulk_create fix; pre-fix: 12.4×) |
+| Benchmark, 10,000 records | Per-row 13.545 s / 35,085 queries; bulk 1.190 s / 205 queries — **11.4× faster** (pre-fix: 11.3×) |
+| MySQL 8.4 CI job, 19 Nov 2026 | **12 failed, 63 passed** on commit `e0babbd`: MySQL does not return PKs from `bulk_create`, so newly created customers had no PK when used for Invoice/Payment rows. Fixed the same day (re-fetch customers by email after `bulk_create`; regression test simulates the MySQL behaviour on SQLite). Re-run of the MySQL job is still pending — do not claim it passed until that job is green. |
+| MySQL 8.4 connector concurrency test | **Not run locally** — this VM has no MySQL server and its Docker daemon is not running. It is written to run in the GitHub Actions MySQL 8.4 job; do not claim it passed until that job is green. |
+| Live Stripe / GitHub API call | Not made; the mock server is the only provider exercised. OAuth 2.0 is documented only, not built. |
+
+Benchmark method and the full results table are in [docs/CONNECTORS.md](docs/CONNECTORS.md) and `scripts/benchmark_results.json`.
 
 ## Agile and SDLC
 
@@ -360,11 +391,12 @@ See `EVALUATION_RESULTS.md` and `docs/RESEARCH.md`.
 ReconDesk/
 ├── core/
 ├── config/
+├── connectors/        # SaaS connector layer (see docs/CONNECTORS.md)
 ├── flask_matcher/
 ├── templates/
 ├── static/
 ├── tests/
-├── scripts/
+├── scripts/           # includes benchmark_sync.py + benchmark_results.json
 ├── docs/
 │   └── screenshots/
 │       ├── dashboard.png
@@ -383,7 +415,7 @@ ReconDesk/
 
 ## Known limitations
 
-- SQLite tests do not establish MySQL transaction or concurrency safety.
+- SQLite alone cannot establish MySQL transaction safety; an InnoDB-specific concurrency test passed in CI, but broader multi-user and production-load testing has not been performed.
 - Matching rules may suggest incorrect records when references are misleading.
 - Staff must review suggestions before confirming allocations.
 - The application does not integrate with real bank accounts.
