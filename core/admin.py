@@ -10,6 +10,7 @@ from .models import (
     Invoice,
     Payment,
     PaymentAllocation,
+    ProcessedEvent,
     ReconciliationRun,
     ReconciliationSuggestion,
 )
@@ -56,5 +57,6 @@ for model in (
     ReconciliationRun,
     ReconciliationSuggestion,
     AuditEvent,
+    ProcessedEvent,
 ):
     admin.site.register(model, ReadOnlyAdmin)

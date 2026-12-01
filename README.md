@@ -149,6 +149,95 @@ ReconDesk integrates Apache Kafka for event-driven communication between compone
 
 ![Kafka and Docker Build Startup](docs/screenshots/05-kafka-and-docker-build-startup.png)
 
+### Step 3 — Application-level integration (1 December 2026)
+
+One correction first: the screenshots above came from a manual Kafka run, but the `docker-compose.yml` in this repository had no Kafka service at all, so the broker could not actually have run from this file. Step 3 adds the missing piece — a single-node Apache Kafka 4.1.1 broker in KRaft mode (no ZooKeeper), a one-shot `kafka-init` service that creates the four topics, and a standalone `consumer` service — and wires the application into it. No other service was changed.
+
+**Event flow**
+
+```text
+Django web/API creates Invoice/Payment
+  -> post_save signal (core/signals.py, created only)
+  -> transaction.on_commit -> core/kafka_events.py
+  -> KafkaProducer (acks=all) -> invoice-events / payment-events
+  -> standalone consumer (python manage.py consume_kafka_events)
+  -> core.kafka_events.process_event()
+  -> ProcessedEvent row + AuditEvent (INVOICE_EVENT_RECEIVED /
+     PAYMENT_EVENT_RECEIVED) in one DB transaction
+```
+
+**Topics**
+
+| Topic | Producer | Consumer | Purpose |
+|---|---|---|---|
+| `invoice-events` | Django on invoice creation | `recondesk-consumer` | Invoice created notifications |
+| `payment-events` | Django on payment creation | `recondesk-consumer` | Payment created notifications |
+| `reconciliation-events` | — (reserved) | — | Created by `kafka-init`; nothing publishes/consumes yet |
+| `allocation-events` | — (reserved) | — | Created by `kafka-init`; nothing publishes/consumes yet |
+
+**Event payload** (JSON; amounts are strings to preserve exact decimals)
+
+```json
+{
+  "event_id": "3f2c…-uuid",
+  "event_type": "invoice.created",
+  "entity_type": "invoice",
+  "entity_id": 42,
+  "timestamp": "2026-12-01T17:30:00+00:00",
+  "data": {
+    "invoice_id": 42,
+    "number": "INV-001",
+    "customer_id": 7,
+    "amount": "5000.00",
+    "issued_on": "2026-12-01",
+    "due_on": "2026-12-31",
+    "finalized": false
+  }
+}
+```
+
+Payment events use `event_type: "payment.created"` with `payment_id`, `reference`, `invoice_hint`, `paid_on` and `amount` in `data`. Every event carries a unique `event_id` (UUID v4).
+
+**Transaction safety and failure behaviour.** Publishing is scheduled with `transaction.on_commit`, so an event is sent only after the creating transaction commits — a rolled-back create publishes nothing. Publishing is best-effort and never breaks invoice/payment creation: if Kafka is disabled (`KAFKA_ENABLED=0`, the default for local/CI runs without a broker) or the broker is unreachable, the failure is logged and the request still succeeds. There is no outbox table in this step, so an event lost to a broker outage is not retried.
+
+**Consumer architecture.** The consumer is a separate process (`core/management/commands/consume_kafka_events.py` → `core/kafka_consumer.py`), runnable independently of the web app, in group `recondesk-consumer` (default). It commits the offset only after `process_event` returns, so a crash before processing re-delivers the message; malformed messages are logged and committed, never retried forever. It never posts a financial allocation and never calls the matching service — allocation still requires a staff decision through `core/services.py`. Only `invoice.created` and `payment.created` are handled.
+
+**Idempotency.** `process_event` claims the `event_id` in the `ProcessedEvent` table (unique `event_id`, migration `core/migrations/0004_processedevent.py`) inside the same transaction as its `AuditEvent` side effect. A replayed event returns `"duplicate"` and creates nothing. Malformed events (missing `event_id`/`event_type`/`entity_id`, non-object payload, unknown type) are rejected without a `ProcessedEvent` row; a well-formed event for a missing entity is recorded as processed so it cannot loop forever.
+
+**Files added/changed in Step 3**
+
+- Added: `core/kafka_events.py`, `core/signals.py`, `core/kafka_consumer.py`, `core/management/commands/consume_kafka_events.py`, `core/migrations/0004_processedevent.py`, `tests/test_kafka_events.py`
+- Changed: `core/models.py` (`ProcessedEvent`), `core/apps.py` (signal wiring), `core/admin.py` (read-only `ProcessedEvent`), `config/settings.py` (`KAFKA_*`), `requirements.txt` + `requirements-windows.txt` (`kafka-python-ng>=2.2,<3`), `docker-compose.yml` (`kafka`, `kafka-init`, `consumer` services; `web` gets `KAFKA_*`), `.env.example` (`KAFKA_*`)
+
+**Start the integrated system (Docker)**
+
+```bash
+docker compose up --build
+# web: http://localhost:8000, broker: localhost:9092, consumer: logs via `docker compose logs -f consumer`
+```
+
+**Run locally without Docker** (Kafka disabled; app works with no broker)
+
+```powershell
+$env:USE_SQLITE="1"; $env:KAFKA_ENABLED="0"
+.\.venv\Scripts\python.exe manage.py migrate
+.\.venv\Scripts\python.exe manage.py runserver 127.0.0.1:8081
+```
+
+With a local broker on `localhost:9092`, set `KAFKA_ENABLED=1` and run the consumer in its own shell: `python manage.py consume_kafka_events` (or `--max-messages 5` for a verification run that exits).
+
+**Verify event publishing and consumption**
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic invoice-events --from-beginning --max-messages 1
+docker compose logs -f consumer
+# then in Django: python manage.py shell -c "from core.models import ProcessedEvent, AuditEvent; print(ProcessedEvent.objects.count(), AuditEvent.objects.filter(action__endswith='EVENT_RECEIVED').count())"
+```
+
+**Step 3 tests.** `tests/test_kafka_events.py` (17 tests, broker mocked): payload structure, invoice/payment publishing once, no publish on update or rollback, nothing published when disabled, broker failure does not break creation, API creation unaffected, consumer processing, the critical duplicate-replay test, no allocations from the consumer, malformed events, missing-entity events, the consumer loop (good + malformed + duplicate messages), and a publish→consume round trip. Full suite on 1 December 2026 in this VM (SQLite): **91 passed, 2 deselected**.
+
+**Step 3 limitations (not verified here).** Live broker produce/consume was *not* run in this VM — it has no Docker daemon (`docker compose` is unavailable), so the compose file was validated by YAML parsing only and the broker interaction is covered by mocked unit tests. The user must run `docker compose up` and the verification commands above on their machine. Connector bulk sync (`bulk_create`) bypasses `post_save`, so connector-synced records do not publish events in this step. No outbox, DLQ, Schema Registry, metrics, or auth changes were added, per the Step 3 scope.
 
 ## Technology stack
 
@@ -415,7 +504,8 @@ See `EVALUATION_RESULTS.md` and `docs/RESEARCH.md`.
 
 ```text
 ReconDesk/
-├── core/
+├── core/              # Django app; kafka_events.py (publish/process),
+│                      # kafka_consumer.py, signals.py, consume_kafka_events cmd
 ├── config/
 ├── connectors/        # SaaS connector layer (see docs/CONNECTORS.md)
 ├── flask_matcher/

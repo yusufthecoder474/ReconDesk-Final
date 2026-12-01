@@ -5,6 +5,7 @@ mysqlclient>=2.2,<2.3
 requests>=2.32,<3
 pandas>=2.2,<3
 gunicorn>=23,<24
+kafka-python-ng>=2.2,<3
 pytest>=8,<10
 pytest-django>=4.11,<5
 ruff>=0.9,<1

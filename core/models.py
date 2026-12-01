@@ -185,3 +185,23 @@ class AuditEvent(models.Model):
     action = models.CharField(max_length=80)
     details = models.JSONField(default=dict)
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class ProcessedEvent(models.Model):
+    """One row per Kafka event the consumer has handled (Step 3).
+
+    ``event_id`` is the deduplication key: it is unique, so a replayed
+    event cannot be processed twice even if two consumer processes race
+    (the loser's insert fails on the unique constraint). A row is written
+    in the same database transaction as the event's side effects, so the
+    record and its effects commit or roll back together.
+    """
+
+    event_id = models.CharField(max_length=64, unique=True, db_index=True)
+    topic = models.CharField(max_length=80)
+    event_type = models.CharField(max_length=80)
+    entity_id = models.IntegerField(null=True, blank=True)
+    processed_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"{self.event_type}:{self.event_id}"

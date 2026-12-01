@@ -11,6 +11,44 @@ services:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 5s
       retries: 30
+  # --- Kafka (Step 3) ---
+  # NOTE: the uploaded ZIP's README described Kafka topics and
+  # screenshots, but this file had no Kafka service at all, so the
+  # broker could not actually have run from this compose file. The
+  # service below is the minimal addition Step 3 needs: a single-node
+  # Apache Kafka 4.1.1 broker in KRaft mode (no ZooKeeper), matching
+  # the version in the brief.
+  kafka:
+    image: apache/kafka:4.1.1
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:29093
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2QkZGMkQ
+    ports: ["9092:9092"]
+    volumes: [kafka_data:/var/lib/kafka/data]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --list"]
+      interval: 10s
+      retries: 12
+  # One-shot: create the four event topics idempotently, then exit.
+  kafka-init:
+    image: apache/kafka:4.1.1
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        for t in invoice-events payment-events reconciliation-events allocation-events; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic $$t --partitions 1 --replication-factor 1
+        done
+    depends_on:
+      kafka: {condition: service_healthy}
   matcher:
     build: .
     command: gunicorn flask_matcher.app:app --bind 0.0.0.0:5000 --workers 2
@@ -24,9 +62,27 @@ services:
     build: .
     command: sh -c 'python manage.py migrate --noinput && python manage.py collectstatic --noinput && gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 2'
     env_file: .env
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_ENABLED: "1"
     ports: ["8000:8000"]
     depends_on:
       db: {condition: service_healthy}
       matcher: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+      kafka-init: {condition: service_completed_successfully}
+  # Standalone Kafka consumer (Step 3). Separate process from `web`;
+  # it only records received events, never posts allocations.
+  consumer:
+    build: .
+    command: sh -c 'python manage.py migrate --noinput && python manage.py consume_kafka_events'
+    env_file: .env
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      db: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+      kafka-init: {condition: service_completed_successfully}
 volumes:
   mysql_data:
+  kafka_data:

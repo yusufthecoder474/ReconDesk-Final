@@ -90,3 +90,14 @@ REST_FRAMEWORK = {
 CSRF_COOKIE_SECURE = not DEBUG
 SESSION_COOKIE_SECURE = not DEBUG
 SECURE_CONTENT_TYPE_NOSNIFF = True
+
+# --- Kafka event streaming (Step 3) ---
+# Publishing is off unless explicitly enabled, so the app keeps working
+# with no broker running (local SQLite dev, CI). The consumer process
+# reads the same settings. Topic names are the contract; they live in
+# core/kafka_events.py.
+KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+KAFKA_ENABLED = os.environ.get("KAFKA_ENABLED", "0") == "1"
+KAFKA_CONSUMER_GROUP_ID = os.environ.get(
+    "KAFKA_CONSUMER_GROUP_ID", "recondesk-consumer"
+)
