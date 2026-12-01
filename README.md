@@ -124,6 +124,32 @@ The totals reconcile:
 
 These values come from one local synthetic demonstration. They are not production business results.
 
+
+## Kafka Event Streaming Implementation
+
+ReconDesk integrates Apache Kafka for event-driven communication between components. Kafka is containerized using Docker Compose and configured with multiple event topics for invoice processing, payments, reconciliation, and allocation workflows.
+
+### Kafka Infrastructure
+
+![Docker Services](docs/screenshots/01-docker-services.png)
+
+### Kafka Topics
+
+![Kafka Topics](docs/screenshots/02-kafka-topics.png)
+
+### Event Production
+
+![Kafka Topic Creation and Producer](docs/screenshots/03-kafka-topic-creation-and-producer.png)
+
+### Event Consumption
+
+![Kafka Consumer Receiving Event](docs/screenshots/04-kafka-consumer-received-event.png)
+
+### Kafka and Docker Build
+
+![Kafka and Docker Build Startup](docs/screenshots/05-kafka-and-docker-build-startup.png)
+
+
 ## Technology stack
 
 | Layer | Technology |
