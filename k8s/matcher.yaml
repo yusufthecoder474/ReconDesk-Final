@@ -1,0 +1,52 @@
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: matcher
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: matcher
+  template:
+    metadata:
+      labels:
+        app: matcher
+    spec:
+      containers:
+        - name: matcher
+          image: docker.io/library/recondesk:dev
+          imagePullPolicy: Never
+          command:
+            - gunicorn
+            - flask_matcher.app:app
+            - --bind
+            - 0.0.0.0:5000
+            - --workers
+            - "2"
+          ports:
+            - containerPort: 5000
+          env:
+            - name: MATCHER_SHARED_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: recondesk-secrets
+                  key: MATCHER_SHARED_TOKEN
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: matcher
+spec:
+  selector:
+    app: matcher
+  ports:
+    - port: 5000
+      targetPort: 5000
+  type: ClusterIP
