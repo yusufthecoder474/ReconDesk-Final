@@ -22,7 +22,9 @@ from .errors import MappingError
 def _require(raw, field):
     value = raw.get(field)
     if value is None or (isinstance(value, str) and not value.strip()):
-        raise MappingError(raw.get("id"), field, "missing or empty")
+        raise MappingError(
+            raw.get("id"), field, "missing or empty", code="missing_field"
+        )
     return value
 
 
@@ -30,7 +32,9 @@ def _text(raw, field, *, required=True):
     value = raw.get(field)
     if value is None or (isinstance(value, str) and not value.strip()):
         if required:
-            raise MappingError(raw.get("id"), field, "missing or empty")
+            raise MappingError(
+                raw.get("id"), field, "missing or empty", code="missing_field"
+            )
         return ""
     return str(value).strip()
 
@@ -45,7 +49,9 @@ def _parse_date(raw, field):
     try:
         return date.fromisoformat(text[:10])
     except ValueError as exc:
-        raise MappingError(raw.get("id"), field, f"not a date: {text!r}") from exc
+        raise MappingError(
+            raw.get("id"), field, f"not a date: {text!r}", code="invalid_date"
+        ) from exc
 
 
 def _parse_datetime(raw, field):
@@ -60,7 +66,10 @@ def _parse_datetime(raw, field):
             parsed = datetime.fromisoformat(text)
         except ValueError as exc:
             raise MappingError(
-                raw.get("id"), field, f"not a datetime: {text!r}"
+                raw.get("id"),
+                field,
+                f"not a datetime: {text!r}",
+                code="invalid_datetime",
             ) from exc
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
@@ -72,23 +81,35 @@ def _parse_amount(raw, field="amount"):
     try:
         return money(value)
     except ValueError as exc:
-        raise MappingError(raw.get("id"), field, str(exc)) from exc
+        raise MappingError(
+            raw.get("id"), field, str(exc), code="invalid_amount"
+        ) from exc
 
 
 def _customer(raw):
     name = _text(raw, "customer_name", required=False)
     email = _text(raw, "customer_email", required=False)
     if not name and not email:
-        raise MappingError(raw.get("id"), "customer", "no name or email")
+        raise MappingError(
+            raw.get("id"), "customer", "no name or email",
+            code="missing_customer",
+        )
     if email and "@" not in email:
-        raise MappingError(raw.get("id"), "customer_email", f"not an email: {email!r}")
+        raise MappingError(
+            raw.get("id"),
+            "customer_email",
+            f"not an email: {email!r}",
+            code="invalid_email",
+        )
     return name, email
 
 
 def map_invoice(raw):
     """Map one external invoice record to ReconDesk Invoice fields."""
     if not isinstance(raw, dict):
-        raise MappingError(None, "record", "record is not an object")
+        raise MappingError(
+            None, "record", "record is not an object", code="invalid_record"
+        )
     external_id = _text(raw, "id")
     name, email = _customer(raw)
     return {
@@ -106,7 +127,9 @@ def map_invoice(raw):
 def map_payment(raw):
     """Map one external payment record to ReconDesk Payment fields."""
     if not isinstance(raw, dict):
-        raise MappingError(None, "record", "record is not an object")
+        raise MappingError(
+            None, "record", "record is not an object", code="invalid_record"
+        )
     external_id = _text(raw, "id")
     name, email = _customer(raw)
     return {

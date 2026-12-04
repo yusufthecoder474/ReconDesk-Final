@@ -145,9 +145,12 @@ Mapping lives in one module (`connectors/mapping.py`) and is pure:
 raw dict in, plain dict out. Amounts reuse `core.logic.money`, so
 external amounts get exactly ReconDesk's own validation (positive,
 ≤ 2 decimals). A record that fails mapping raises `MappingError`;
-the sync logs it (record id, field, reason — capped at 50 samples
-in the run's `details`) and continues with the next record. It
-never crashes the run.
+the sync persists it to the `RejectedRecord` quarantine (full
+payload, stable reason code, deterministic fingerprint) and
+continues with the next record. It never crashes the run. The run
+details hold only an aggregated rejection summary. See
+`docs/DATA_QUALITY.md` for the quarantine, the counters and
+reconciliation.
 
 ## Idempotency
 

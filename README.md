@@ -509,8 +509,9 @@ Current results, verified 2–4 December 2026 in this VM unless a row says other
 
 | Check | Verified result |
 |---|---|
-| Pytest, SQLite | **120 passed, 7 deselected** (the 7 MySQL-only tests) — verified 4 December 2026 |
-| Pytest, MySQL 8.4.13 | **127 passed** (full suite, including the 6-thread simultaneous-delivery test and the 16 warehouse tests) — verified 4 December 2026 |
+| Pytest, SQLite | **142 passed, 7 deselected** (the 7 MySQL-only tests) — verified 4 December 2026 |
+| Pytest, MySQL 8.4.13 | **149 passed** (full suite, including the 6-thread simultaneous-delivery test, the 16 warehouse tests and the 22 data-quality tests) — verified 4 December 2026 |
+| Data-quality quarantine | `RejectedRecord` (SHA-256 fingerprint, atomic upsert, occurrence counts) + DQ counters + per-run reconciliation; 22 tests in `tests/test_data_quality.py` — verified 4 December 2026 on SQLite and MySQL 8.4.13; see `docs/DATA_QUALITY.md` |
 | Warehouse ETL + analytical queries | 16 warehouse tests in `tests/test_warehouse.py` (dimensions, fact grain, multiple/partial allocations, unmatched payments, ETL idempotency, exact results for all five analytical queries) — verified 4 December 2026 on SQLite and MySQL 8.4.13 |
 | Warehouse benchmark, MySQL 8.4.13 | 150,000 fact rows (10k customers / 100k invoices / 100k payments / 50k allocations): monthly revenue 755 ms mean, customer lifetime value 438 ms, average payment lag 616 ms, reconciliation rate 198 ms, unmatched payment aging 479 ms — after four covering indexes (migration `0002`); see `docs/WAREHOUSE_BENCHMARK.md` |
 | Connector tests | 25 unit (mocked HTTP, incl. the bulk_create-no-PKs regression test) + 6 mock-server integration + 1 MySQL concurrency test |

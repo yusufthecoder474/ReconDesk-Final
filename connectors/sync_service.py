@@ -20,8 +20,8 @@ from core.models import Customer, Invoice, Payment, PaymentAllocation
 
 from .errors import MappingError
 from .models import ConnectorSyncRun, ConnectorSyncState
+from .quarantine import quarantine_rejection
 
-MAX_MAPPING_ERROR_SAMPLES = 50
 BATCH_SIZE = 500
 
 _MODEL = {"invoices": Invoice, "payments": Payment}
@@ -80,13 +80,50 @@ def finish_run(run, status, error="", details=None):
             "error",
             "details",
             "records_fetched",
+            "records_accepted",
             "records_created",
             "records_updated",
             "records_skipped",
             "mapping_errors",
+            "quarantine_failures",
+            "reconciliation_status",
         ]
     )
     return run
+
+
+def reconcile_counts(fetched, accepted, created, updated, skipped, rejected):
+    """Check the run accounting invariant.
+
+    The invariant (see ``docs/DATA_QUALITY.md``) is::
+
+        fetched == accepted + rejected
+        accepted == created + updated + skipped
+
+    Every fetched record is either accepted (passed mapping) or
+    rejected (failed mapping), and every accepted record has exactly
+    one upsert outcome. Returns ``(status, discrepancies)`` where
+    ``status`` is ``"passed"`` or ``"failed"`` and ``discrepancies``
+    is a list of human-readable descriptions of each violated
+    equation (empty when the run reconciles).
+    """
+    discrepancies = []
+    if fetched != accepted + rejected:
+        discrepancies.append(
+            f"fetched ({fetched}) != accepted ({accepted}) "
+            f"+ rejected ({rejected})"
+        )
+    if accepted != created + updated + skipped:
+        discrepancies.append(
+            f"accepted ({accepted}) != created ({created}) "
+            f"+ updated ({updated}) + skipped ({skipped})"
+        )
+    status = (
+        ConnectorSyncRun.RECONCILIATION_PASSED
+        if not discrepancies
+        else ConnectorSyncRun.RECONCILIATION_FAILED
+    )
+    return status, discrepancies
 
 
 def clear_stale_lease(connector_name, force=False, max_age_minutes=60):
@@ -355,11 +392,28 @@ def persist_batch(resource, mapped_records, *, source, use_bulk=True):
 
 
 def run_sync(connector, full=False, use_bulk=True):
-    """Drive one connector to exhaustion and return its SyncRun."""
+    """Drive one connector to exhaustion and return its SyncRun.
+
+    Every record that fails mapping is persisted to the
+    :class:`RejectedRecord` quarantine (see
+    ``connectors.quarantine``) — there is no cap on how many
+    rejections are retained. The run's ``details`` holds only an
+    aggregated rejection summary (counts by reason code and by
+    resource), never the raw payloads and never a capped sample list.
+
+    If a rejection cannot be durably persisted to the quarantine,
+    the record is NOT reported as safely processed: the run is
+    marked failed and the incremental watermark is not advanced, so
+    the next run re-fetches from the previous cursor and the failed
+    record is retried. The watermark only ever advances from
+    successfully-mapped records.
+    """
     run, is_winner = acquire_run(connector.name)
     if not is_winner:
         return run
-    mapping_errors = []
+    rejection_summary = {"total": 0, "by_reason_code": {}, "by_resource": {}}
+    quarantine_errors = []
+    quarantine_failed = False
     customers_created = 0
     max_updated_at = None
     max_external_id = ""
@@ -385,16 +439,26 @@ def run_sync(connector, full=False, use_bulk=True):
                         mapped = connector.map_to_internal(resource, raw)
                     except MappingError as exc:
                         run.mapping_errors += 1
-                        if len(mapping_errors) < MAX_MAPPING_ERROR_SAMPLES:
-                            mapping_errors.append(
-                                {
-                                    "resource": resource,
-                                    "record_id": exc.record_id,
-                                    "field": exc.field,
-                                    "reason": exc.reason,
-                                }
+                        rejection_summary["total"] += 1
+                        by_code = rejection_summary["by_reason_code"]
+                        by_code[exc.code] = by_code.get(exc.code, 0) + 1
+                        by_resource = rejection_summary["by_resource"]
+                        by_resource[resource] = by_resource.get(resource, 0) + 1
+                        try:
+                            quarantine_rejection(
+                                connector.name, resource, raw, exc, run
+                            )
+                        except Exception as qexc:  # noqa: BLE001 - counted, not lost
+                            # Not durably persisted: count it and flag
+                            # the run. The watermark must not advance
+                            # past this batch (handled below).
+                            run.quarantine_failures += 1
+                            quarantine_failed = True
+                            quarantine_errors.append(
+                                f"{type(qexc).__name__}: {qexc}"
                             )
                         continue
+                    run.records_accepted += 1
                     mapped_records.append(mapped)
                     updated_at = mapped.get("updated_at")
                     if updated_at is not None and (
@@ -423,6 +487,42 @@ def run_sync(connector, full=False, use_bulk=True):
                 if page.next_cursor is None:
                     break
                 cursor = page.next_cursor
+        reconciliation_status, discrepancies = reconcile_counts(
+            run.records_fetched,
+            run.records_accepted,
+            run.records_created,
+            run.records_updated,
+            run.records_skipped,
+            run.mapping_errors,
+        )
+        run.reconciliation_status = reconciliation_status
+        reconciliation = {
+            "status": reconciliation_status,
+            "discrepancies": discrepancies,
+        }
+        if quarantine_failed:
+            # A rejection was not durably persisted: do not advance
+            # the watermark, so the next incremental run re-fetches
+            # from the previous cursor and the record is retried.
+            finish_run(
+                run,
+                ConnectorSyncRun.STATUS_FAILED,
+                error=(
+                    "Quarantine persistence failed for "
+                    f"{run.quarantine_failures} rejected record(s); "
+                    "watermark not advanced. First failure: "
+                    f"{quarantine_errors[0] if quarantine_errors else 'unknown'}"
+                ),
+                details={
+                    "rejection_summary": rejection_summary,
+                    "reconciliation": reconciliation,
+                    "quarantine_errors": quarantine_errors[:10],
+                    "customers_created": customers_created,
+                    "full": full,
+                    "use_bulk": use_bulk,
+                },
+            )
+            return run
         if max_updated_at is not None:
             with transaction.atomic():
                 state = (
@@ -447,19 +547,34 @@ def run_sync(connector, full=False, use_bulk=True):
             run,
             ConnectorSyncRun.STATUS_SUCCEEDED,
             details={
-                "mapping_errors": mapping_errors,
+                "rejection_summary": rejection_summary,
+                "reconciliation": reconciliation,
                 "customers_created": customers_created,
                 "full": full,
                 "use_bulk": use_bulk,
             },
         )
     except Exception as exc:  # noqa: BLE001 - run must be marked failed
+        reconciliation_status, discrepancies = reconcile_counts(
+            run.records_fetched,
+            run.records_accepted,
+            run.records_created,
+            run.records_updated,
+            run.records_skipped,
+            run.mapping_errors,
+        )
+        run.reconciliation_status = reconciliation_status
         finish_run(
             run,
             ConnectorSyncRun.STATUS_FAILED,
             error=f"{type(exc).__name__}: {exc}",
             details={
-                "mapping_errors": mapping_errors,
+                "rejection_summary": rejection_summary,
+                "reconciliation": {
+                    "status": reconciliation_status,
+                    "discrepancies": discrepancies,
+                },
+                "quarantine_errors": quarantine_errors[:10],
                 "customers_created": customers_created,
                 "full": full,
                 "use_bulk": use_bulk,
