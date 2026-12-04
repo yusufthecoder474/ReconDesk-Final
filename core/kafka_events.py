@@ -9,6 +9,14 @@ transaction that created the record has committed. A rolled-back
 transaction publishes nothing. Publishing is best-effort and never
 breaks invoice/payment creation: if Kafka is disabled or the broker is
 unreachable, the failure is logged and the request still succeeds.
+Publishing flushes synchronously with a 2-second timeout
+(``producer.flush(timeout=2)``), so a down broker adds up to 2 s to
+the invoice/payment request that created the record. This is
+deliberate: the flush is what makes the publish durable before the
+request returns (``acks="all"`` + flush = the broker accepted the
+record). Fire-and-forget (no flush) would remove the latency but
+could silently drop events when the web process exits before the
+background send completes, so the flush stays.
 There is no outbox table in this step; an event lost to a broker outage
 is not retried (see README, "Known limitations").
 
@@ -32,7 +40,7 @@ import logging
 import uuid
 
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
@@ -182,6 +190,13 @@ def process_event(event, *, topic=None):
     An unknown ``event_type`` returns ``"ignored"``. A well-formed event
     whose entity no longer exists returns ``"entity_missing"`` and *is*
     recorded as processed, so replaying it does not loop forever.
+    A concurrent duplicate — two consumers claiming the same
+    ``event_id`` at once — also returns ``"duplicate"``: an
+    ``IntegrityError`` is only treated as a duplicate after re-reading
+    proves the row exists; any other database error propagates. A
+    propagated ``IntegrityError`` is treated by the consumer as
+    transient (never committed, retried): the re-read cannot prove
+    which constraint failed, so the error is not proven permanent.
     """
     from .models import AuditEvent, Invoice, Payment, ProcessedEvent
 
@@ -206,32 +221,53 @@ def process_event(event, *, topic=None):
     topic_name, _label, audit_action = _KNOWN_EVENTS[event_type]
     topic_name = topic or topic_name
     model = Invoice if event_type == EVENT_INVOICE_CREATED else Payment
-    with transaction.atomic():
-        _, created = ProcessedEvent.objects.get_or_create(
-            event_id=event_id,
-            defaults={
-                "topic": topic_name,
-                "event_type": event_type,
-                "entity_id": entity_id,
-            },
-        )
-        if not created:
-            return "duplicate"
-        if not model.objects.filter(pk=entity_id).exists():
-            logger.warning(
-                "Kafka event %s references missing %s %s",
-                event_id,
-                _label,
-                entity_id,
+    try:
+        with transaction.atomic():
+            _, created = ProcessedEvent.objects.get_or_create(
+                event_id=event_id,
+                defaults={
+                    "topic": topic_name,
+                    "event_type": event_type,
+                    "entity_id": entity_id,
+                },
             )
-            return "entity_missing"
-        AuditEvent.objects.create(
-            actor=None,
-            action=audit_action,
-            details={
-                "event_id": event_id,
-                "topic": topic_name,
-                "entity_id": entity_id,
-            },
-        )
+            if not created:
+                return "duplicate"
+            if not model.objects.filter(pk=entity_id).exists():
+                logger.warning(
+                    "Kafka event %s references missing %s %s",
+                    event_id,
+                    _label,
+                    entity_id,
+                )
+                return "entity_missing"
+            AuditEvent.objects.create(
+                actor=None,
+                action=audit_action,
+                details={
+                    "event_id": event_id,
+                    "topic": topic_name,
+                    "entity_id": entity_id,
+                },
+            )
+    except IntegrityError:
+        # Two consumers can claim the same event_id at the same time.
+        # The loser's INSERT fails on the unique event_id constraint,
+        # but Django's get_or_create retries its SELECT inside the
+        # same transaction, which under MySQL REPEATABLE READ cannot
+        # see the winner's row yet, so the IntegrityError escapes
+        # instead of returning ("duplicate"). Confirm this error
+        # really was this event's unique constraint by re-reading in
+        # a fresh transaction (the failed one has rolled back, so the
+        # winner's committed row is visible now): if the row is
+        # there, this delivery is a duplicate. If it is not, the
+        # error came from somewhere else and must propagate — it is
+        # never silently treated as a duplicate.
+        if ProcessedEvent.objects.filter(event_id=event_id).exists():
+            logger.info(
+                "Kafka event %s already processed (concurrent duplicate)",
+                event_id,
+            )
+            return "duplicate"
+        raise
     return "processed"

@@ -362,3 +362,410 @@ def test_consumer_loop_handles_good_bad_and_duplicate_messages():
     assert fake.closed is True
     assert ProcessedEvent.objects.count() == 1
     assert AuditEvent.objects.filter(action="INVOICE_EVENT_RECEIVED").count() == 1
+
+
+# --- Concurrent delivery (Step 4, Priority 1) -------------------------
+
+
+@pytest.mark.django_db
+def test_concurrent_duplicate_integrity_error_is_a_duplicate():
+    """A lost race on event_id is a duplicate, not a crash.
+
+    The winner's ProcessedEvent row already exists, so when the
+    loser's claim raises IntegrityError the re-read finds the row
+    and process_event returns "duplicate" with no extra side effect.
+    """
+    from django.db import IntegrityError
+
+    invoice = make_invoice()
+    event = build_invoice_event(invoice, event_id="evt-race-1")
+    ProcessedEvent.objects.create(
+        event_id="evt-race-1",
+        topic=TOPIC_INVOICE_EVENTS,
+        event_type=EVENT_INVOICE_CREATED,
+        entity_id=invoice.pk,
+    )
+    with patch.object(
+        ProcessedEvent.objects,
+        "get_or_create",
+        side_effect=IntegrityError("Duplicate entry 'evt-race-1' for key 'event_id'"),
+    ):
+        assert process_event(event) == "duplicate"
+    assert ProcessedEvent.objects.filter(event_id="evt-race-1").count() == 1
+    assert AuditEvent.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_unrelated_integrity_error_is_not_swallowed_as_duplicate():
+    """An IntegrityError with no matching ProcessedEvent row propagates.
+
+    Only an error proven to be this event's unique event_id
+    constraint may become "duplicate". Anything else is a genuine
+    database error and must reach the caller (the consumer treats
+    it as transient and does not commit the offset).
+    """
+    import pytest
+    from django.db import IntegrityError
+
+    invoice = make_invoice()
+    event = build_invoice_event(invoice, event_id="evt-race-2")
+    with patch.object(
+        ProcessedEvent.objects,
+        "get_or_create",
+        side_effect=IntegrityError("Column 'topic' cannot be null"),
+    ):
+        with pytest.raises(IntegrityError):
+            process_event(event)
+    assert ProcessedEvent.objects.count() == 0
+    assert AuditEvent.objects.count() == 0
+
+
+@pytest.mark.mysql
+@pytest.mark.django_db(transaction=True)
+def test_simultaneous_delivery_processes_event_once():
+    """Six threads delivering the same event at once: one processing.
+
+    This is the real race, not a sequential replay: every worker
+    starts together behind a barrier, so their ProcessedEvent
+    claims overlap. Exactly one worker processes the event; the
+    rest get "duplicate". Runs against MySQL/InnoDB only — SQLite
+    locking is not equivalent (see tests/test_mysql_integrity.py).
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from django.conf import settings
+    from django.db import close_old_connections
+
+    if settings.DATABASES["default"]["ENGINE"] != "django.db.backends.mysql":
+        pytest.skip("Requires MySQL/InnoDB; SQLite locking is not equivalent")
+
+    invoice = make_invoice()
+    event = build_invoice_event(invoice, event_id="evt-sim-1")
+    barrier = threading.Barrier(6)
+
+    def attempt():
+        close_old_connections()
+        try:
+            barrier.wait(timeout=30)
+            return process_event(dict(event))
+        except Exception as exc:  # noqa: BLE001 - returned for assertion
+            return exc
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        outcomes = list(pool.map(lambda _n: attempt(), range(6)))
+
+    assert outcomes.count("processed") == 1, outcomes
+    assert outcomes.count("duplicate") == 5, outcomes
+    assert not [o for o in outcomes if isinstance(o, Exception)]
+    assert ProcessedEvent.objects.filter(event_id="evt-sim-1").count() == 1
+    assert (
+        AuditEvent.objects.filter(
+            action="INVOICE_EVENT_RECEIVED",
+            details__event_id="evt-sim-1",
+        ).count()
+        == 1
+    )
+
+
+# --- Consumer error handling (Step 4, Priority 2) ---------------------
+
+
+@pytest.mark.django_db
+def test_consumer_retries_transient_error_then_commits():
+    """A transient DB failure is retried, not committed or skipped."""
+    import json
+
+    from django.db import OperationalError
+
+    invoice = make_invoice()
+    event = build_invoice_event(invoice, event_id="evt-retry-1")
+    good = FakeMessage(
+        TOPIC_INVOICE_EVENTS, str(invoice.pk), json.dumps(event).encode()
+    )
+    fake = FakeConsumer([good])
+    with (
+        patch("core.kafka_consumer.KafkaConsumer", return_value=fake),
+        patch(
+            "core.kafka_consumer.process_event",
+            side_effect=[OperationalError("db down"), "processed"],
+        ) as mock_process,
+    ):
+        count = run_consumer(max_messages=1, backoff_base=0)
+    assert count == 1
+    assert mock_process.call_count == 2
+    assert fake.commits == 1
+    assert fake.closed is True
+
+
+@pytest.mark.django_db
+def test_consumer_does_not_commit_transient_error_after_max_retries():
+    """Past the retry budget the consumer exits without committing.
+
+    The message stays uncommitted, so it is redelivered on the next
+    start instead of being silently skipped.
+    """
+    import json
+
+    import pytest
+    from django.db import OperationalError
+
+    from core.kafka_consumer import TransientConsumerError
+
+    invoice = make_invoice()
+    event = build_invoice_event(invoice, event_id="evt-retry-2")
+    good = FakeMessage(
+        TOPIC_INVOICE_EVENTS, str(invoice.pk), json.dumps(event).encode()
+    )
+    fake = FakeConsumer([good])
+    with (
+        patch("core.kafka_consumer.KafkaConsumer", return_value=fake),
+        patch(
+            "core.kafka_consumer.process_event",
+            side_effect=OperationalError("db down"),
+        ) as mock_process,
+    ):
+        with pytest.raises(TransientConsumerError):
+            run_consumer(max_messages=1, max_retries=2, backoff_base=0)
+    assert mock_process.call_count == 3  # 1 attempt + 2 retries
+    assert fake.commits == 0
+    assert fake.closed is True
+    assert ProcessedEvent.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_consumer_does_not_commit_unrelated_integrity_error():
+    """An unrelated IntegrityError is transient: never committed.
+
+    The error reaches the consumer through the real process_event
+    (get_or_create raises, no row exists, so it propagates). The
+    consumer retries it like any transient database error and,
+    past the retry budget, exits without committing — the message
+    is redelivered on the next start, not silently discarded.
+    """
+    import json
+
+    import pytest
+    from django.db import IntegrityError
+
+    from core.kafka_consumer import TransientConsumerError
+
+    invoice = make_invoice()
+    event = build_invoice_event(invoice, event_id="evt-integrity-1")
+    good = FakeMessage(
+        TOPIC_INVOICE_EVENTS, str(invoice.pk), json.dumps(event).encode()
+    )
+    fake = FakeConsumer([good])
+    with (
+        patch("core.kafka_consumer.KafkaConsumer", return_value=fake),
+        patch.object(
+            ProcessedEvent.objects,
+            "get_or_create",
+            side_effect=IntegrityError("Column 'topic' cannot be null"),
+        ) as mock_claim,
+    ):
+        with pytest.raises(TransientConsumerError):
+            run_consumer(max_messages=1, max_retries=2, backoff_base=0)
+    assert mock_claim.call_count == 3  # 1 attempt + 2 retries
+    assert fake.commits == 0
+    assert fake.closed is True
+    assert ProcessedEvent.objects.count() == 0
+    assert AuditEvent.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_consumer_commits_poison_message_and_continues():
+    """A non-transient processing failure is committed, not retried.
+
+    The poison message can never succeed, so holding the offset
+    would stall the partition forever. The next message is still
+    processed normally.
+    """
+    import json
+
+    from core.kafka_events import process_event as real_process_event
+
+    invoice = make_invoice()
+    event1 = build_invoice_event(invoice, event_id="evt-poison-1")
+    event2 = build_invoice_event(invoice, event_id="evt-poison-2")
+    bad = FakeMessage(
+        TOPIC_INVOICE_EVENTS, str(invoice.pk), json.dumps(event1).encode()
+    )
+    good = FakeMessage(
+        TOPIC_INVOICE_EVENTS, str(invoice.pk), json.dumps(event2).encode()
+    )
+    fake = FakeConsumer([bad, good])
+
+    def _process(event, topic=None):
+        if event["event_id"] == "evt-poison-1":
+            raise ValueError("boom")
+        return real_process_event(event, topic=topic)
+
+    with (
+        patch("core.kafka_consumer.KafkaConsumer", return_value=fake),
+        patch("core.kafka_consumer.process_event", side_effect=_process),
+    ):
+        count = run_consumer(max_messages=2, backoff_base=0)
+    assert count == 2
+    assert fake.commits == 2
+    assert fake.closed is True
+    assert ProcessedEvent.objects.filter(event_id="evt-poison-2").count() == 1
+    assert ProcessedEvent.objects.filter(event_id="evt-poison-1").count() == 0
+
+
+@pytest.mark.django_db
+def test_consumer_retries_when_commit_fails():
+    """A failed offset commit is retried; the event is not processed twice.
+
+    The first attempt records the event but the commit raises, so the
+    retry re-runs process_event (which returns "duplicate") and
+    commits then. Exactly one ProcessedEvent and one AuditEvent exist.
+    """
+    import json
+
+    from kafka.errors import KafkaError
+
+    invoice = make_invoice()
+    event = build_invoice_event(invoice, event_id="evt-commit-1")
+    good = FakeMessage(
+        TOPIC_INVOICE_EVENTS, str(invoice.pk), json.dumps(event).encode()
+    )
+
+    class FlakyCommitConsumer(FakeConsumer):
+        def __init__(self, messages):
+            super().__init__(messages)
+            self.commit_attempts = 0
+
+        def commit(self):
+            self.commit_attempts += 1
+            if self.commit_attempts == 1:
+                raise KafkaError("commit failed")
+            super().commit()
+
+    fake = FlakyCommitConsumer([good])
+    with patch("core.kafka_consumer.KafkaConsumer", return_value=fake):
+        count = run_consumer(max_messages=1, backoff_base=0)
+    assert count == 1
+    assert fake.commit_attempts == 2
+    assert fake.commits == 1
+    assert fake.closed is True
+    assert ProcessedEvent.objects.filter(event_id="evt-commit-1").count() == 1
+    assert (
+        AuditEvent.objects.filter(
+            action="INVOICE_EVENT_RECEIVED",
+            details__event_id="evt-commit-1",
+        ).count()
+        == 1
+    )
+
+
+@pytest.mark.django_db
+def test_consumer_reconnects_after_broker_disconnect():
+    """A dropped broker connection recreates the consumer; nothing is lost.
+
+    The first consumer yields one message, then the connection drops
+    mid-poll. The consumer is closed, a fresh one is created, and
+    polling resumes — both messages are processed exactly once.
+    """
+    import json
+
+    from kafka.errors import KafkaError
+
+    invoice = make_invoice()
+    event1 = build_invoice_event(invoice, event_id="evt-reconn-1")
+    event2 = build_invoice_event(invoice, event_id="evt-reconn-2")
+    msg1 = FakeMessage(
+        TOPIC_INVOICE_EVENTS, str(invoice.pk), json.dumps(event1).encode()
+    )
+    msg2 = FakeMessage(
+        TOPIC_INVOICE_EVENTS, str(invoice.pk), json.dumps(event2).encode()
+    )
+
+    class FlakyConsumer:
+        """Yields one message, then drops the broker connection."""
+
+        def __init__(self, messages):
+            self._messages = messages
+            self.commits = 0
+            self.closed = False
+
+        def __iter__(self):
+            yield self._messages[0]
+            raise KafkaError("broker down")
+
+        def commit(self):
+            self.commits += 1
+
+        def close(self):
+            self.closed = True
+
+    first = FlakyConsumer([msg1])
+    second = FakeConsumer([msg2])
+    with patch("core.kafka_consumer.KafkaConsumer", side_effect=[first, second]):
+        count = run_consumer(max_messages=2, backoff_base=0)
+    assert count == 2
+    assert first.commits == 1 and first.closed is True
+    assert second.commits == 1 and second.closed is True
+    assert (
+        ProcessedEvent.objects.filter(
+            event_id__in=["evt-reconn-1", "evt-reconn-2"]
+        ).count()
+        == 2
+    )
+
+
+@pytest.mark.django_db
+def test_consumer_reconnects_when_commit_fails_with_broken_connection():
+    """A commit that fails because the broker is gone reconnects.
+
+    The first consumer records the event but its commit raises
+    KafkaConnectionError (the broker connection is lost). The
+    consumer is closed and a fresh one is created; the uncommitted
+    message is redelivered, process_event returns "duplicate", and
+    the new consumer commits it. Exactly one ProcessedEvent and
+    one AuditEvent exist — no duplicate side effects.
+    """
+    import json
+
+    from kafka.errors import KafkaConnectionError
+
+    invoice = make_invoice()
+    event = build_invoice_event(invoice, event_id="evt-reconn-commit-1")
+    msg = FakeMessage(
+        TOPIC_INVOICE_EVENTS, str(invoice.pk), json.dumps(event).encode()
+    )
+
+    class BrokenCommitConsumer(FakeConsumer):
+        """Records the event, then loses the broker at commit."""
+
+        def __init__(self, messages):
+            super().__init__(messages)
+            self.commit_attempts = 0
+
+        def commit(self):
+            self.commit_attempts += 1
+            raise KafkaConnectionError("broker connection lost")
+
+    first = BrokenCommitConsumer([msg])
+    second = FakeConsumer([msg])
+    with patch(
+        "core.kafka_consumer.KafkaConsumer",
+        side_effect=[first, second],
+    ) as mock_ctor:
+        count = run_consumer(max_messages=1, backoff_base=0)
+    assert count == 1
+    assert mock_ctor.call_count == 2  # a fresh consumer was created
+    assert first.commit_attempts == 1
+    assert first.closed is True
+    assert second.commits == 1
+    assert second.closed is True
+    assert ProcessedEvent.objects.filter(event_id="evt-reconn-commit-1").count() == 1
+    assert (
+        AuditEvent.objects.filter(
+            action="INVOICE_EVENT_RECEIVED",
+            details__event_id="evt-reconn-commit-1",
+        ).count()
+        == 1
+    )
