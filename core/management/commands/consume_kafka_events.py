@@ -6,8 +6,11 @@ Separate process from the Django web app::
     python manage.py consume_kafka_events --max-messages 5  # verify, then exit
 
 Requires the broker named by KAFKA_BOOTSTRAP_SERVERS and the
-ProcessedEvent table (run ``migrate`` first; the Docker ``consumer``
-service does this for you).
+ProcessedEvent table (run ``migrate`` first; in Docker, the ``web``
+service is the only migrator — the consumer retries transient
+database errors until the tables exist). Runs until stopped with
+Ctrl-C; uncommitted events are redelivered on the next run and
+deduplicated.
 """
 
 from django.core.management.base import BaseCommand
@@ -41,6 +44,14 @@ class Command(BaseCommand):
             default=None,
             help="Stop after N messages (for verification runs)",
         )
+        parser.add_argument(
+            "--max-retries",
+            type=int,
+            default=None,
+            help="Max retries of one transiently failing message "
+            "(default: retry forever; the message is never committed "
+            "while it keeps failing)",
+        )
 
     def handle(self, *args, **options):
         self.stdout.write(
@@ -52,6 +63,7 @@ class Command(BaseCommand):
                 topics=options["topics"],
                 group_id=options["group_id"],
                 max_messages=options["max_messages"],
+                max_retries=options["max_retries"],
             )
         except KeyboardInterrupt:
             self.stdout.write(self.style.WARNING("Consumer stopped"))
