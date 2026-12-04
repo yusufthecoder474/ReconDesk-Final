@@ -11,8 +11,11 @@ def positive_amount(value):
 
 
 class Customer(models.Model):
-    name = models.CharField(max_length=160)
-    email = models.EmailField(blank=True)
+    # Indexed (Item 1): the sync batch resolution looks customers up by
+    # email and by name (connectors/sync_service.py:_fetch_customer_maps).
+    # EXPLAIN showed a full table scan for both before these indexes.
+    name = models.CharField(max_length=160, db_index=True)
+    email = models.EmailField(blank=True, db_index=True)
 
     def __str__(self):
         return self.name
@@ -24,7 +27,14 @@ class Invoice(models.Model):
     issued_on = models.DateField()
     due_on = models.DateField()
     amount = models.DecimalField(
-        max_digits=14, decimal_places=2, validators=[positive_amount]
+        # Indexed (Item 1): the dashboard sums all invoice amounts
+        # (core/api.py:74, core/views.py:27). EXPLAIN showed a full
+        # table scan; a covering index on amount lets MySQL sum from
+        # the index alone.
+        max_digits=14,
+        decimal_places=2,
+        validators=[positive_amount],
+        db_index=True,
     )
     finalized = models.BooleanField(default=False)
     # Connector origin. NULL/NULL means "entered manually in ReconDesk".
@@ -95,7 +105,14 @@ class Payment(models.Model):
     invoice_hint = models.CharField(max_length=50, blank=True)
     paid_on = models.DateField()
     amount = models.DecimalField(
-        max_digits=14, decimal_places=2, validators=[positive_amount]
+        # Indexed (Item 1): the dashboard sums all payment amounts
+        # (core/api.py:75, core/views.py:28). EXPLAIN showed a full
+        # table scan; a covering index on amount lets MySQL sum from
+        # the index alone.
+        max_digits=14,
+        decimal_places=2,
+        validators=[positive_amount],
+        db_index=True,
     )
     # Connector origin; see Invoice.source / external_id.
     source = models.CharField(max_length=40, null=True, blank=True, db_index=True)
