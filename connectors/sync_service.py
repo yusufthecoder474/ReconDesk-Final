@@ -500,19 +500,36 @@ def run_sync(connector, full=False, use_bulk=True):
             "status": reconciliation_status,
             "discrepancies": discrepancies,
         }
-        if quarantine_failed:
-            # A rejection was not durably persisted: do not advance
-            # the watermark, so the next incremental run re-fetches
-            # from the previous cursor and the record is retried.
-            finish_run(
-                run,
-                ConnectorSyncRun.STATUS_FAILED,
-                error=(
+        if (
+            quarantine_failed
+            or reconciliation_status
+            == ConnectorSyncRun.RECONCILIATION_FAILED
+        ):
+            # A rejection was not durably persisted, or the run's own
+            # counters do not reconcile: do not advance the watermark,
+            # so the next incremental run re-fetches from the previous
+            # cursor and the affected records are retried.
+            errors = []
+            if quarantine_failed:
+                errors.append(
                     "Quarantine persistence failed for "
                     f"{run.quarantine_failures} rejected record(s); "
                     "watermark not advanced. First failure: "
                     f"{quarantine_errors[0] if quarantine_errors else 'unknown'}"
-                ),
+                )
+            if (
+                reconciliation_status
+                == ConnectorSyncRun.RECONCILIATION_FAILED
+            ):
+                errors.append(
+                    "Reconciliation failed: "
+                    + "; ".join(discrepancies)
+                    + "; watermark not advanced"
+                )
+            finish_run(
+                run,
+                ConnectorSyncRun.STATUS_FAILED,
+                error="; ".join(errors),
                 details={
                     "rejection_summary": rejection_summary,
                     "reconciliation": reconciliation,
