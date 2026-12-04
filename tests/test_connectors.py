@@ -16,7 +16,7 @@ from connectors.errors import ConnectorAuthError, ConnectorError, MappingError
 from connectors.http_client import RetryingHttpClient
 from connectors.mapping import map_invoice, map_payment
 from connectors.mock_connector import MockConnector
-from connectors.models import ConnectorSyncRun, ConnectorSyncState
+from connectors.models import ConnectorSyncRun, ConnectorSyncState, RejectedRecord
 from core.models import Customer, Invoice, Payment
 
 
@@ -350,7 +350,24 @@ def test_sync_logs_mapping_error_and_continues(connector, dataset):
     assert run.mapping_errors == 1
     assert run.records_created == 5  # 3 invoices + 2 good payments
     assert Payment.objects.count() == 2
-    assert run.details["mapping_errors"][0]["record_id"] == "pay_00099"
+    # The failure is persisted in the quarantine, not just sampled
+    # in the run details: one row, original payload preserved.
+    rejected = RejectedRecord.objects.get()
+    assert rejected.source_name == "mock"
+    assert rejected.resource == "payments"
+    assert rejected.external_id == "pay_00099"
+    assert rejected.field == "amount"
+    assert rejected.reason_code == "invalid_amount"
+    assert rejected.payload["amount"] == "not-a-number"
+    assert rejected.payload["id"] == "pay_00099"
+    assert rejected.occurrence_count == 1
+    assert rejected.sync_run_id == run.pk
+    # The run details hold only an aggregated summary now.
+    summary = run.details["rejection_summary"]
+    assert summary["total"] == 1
+    assert summary["by_reason_code"] == {"invalid_amount": 1}
+    assert summary["by_resource"] == {"payments": 1}
+    assert "mapping_errors" not in run.details
 
 
 @pytest.mark.django_db

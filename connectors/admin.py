@@ -3,7 +3,7 @@ management command or the staff API, never by editing rows here."""
 
 from django.contrib import admin
 
-from .models import ConnectorSyncRun, ConnectorSyncState
+from .models import ConnectorSyncRun, ConnectorSyncState, RejectedRecord
 
 
 @admin.register(ConnectorSyncState)
@@ -23,6 +23,8 @@ class ConnectorSyncRunAdmin(admin.ModelAdmin):
         "records_created",
         "records_updated",
         "mapping_errors",
+        "quarantine_failures",
+        "reconciliation_status",
     )
     readonly_fields = (
         "connector_name",
@@ -31,12 +33,52 @@ class ConnectorSyncRunAdmin(admin.ModelAdmin):
         "started_at",
         "finished_at",
         "records_fetched",
+        "records_accepted",
         "records_created",
         "records_updated",
         "records_skipped",
         "mapping_errors",
+        "quarantine_failures",
+        "reconciliation_status",
         "error",
         "details",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(RejectedRecord)
+class RejectedRecordAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "source_name",
+        "resource",
+        "external_id",
+        "field",
+        "reason_code",
+        "occurrence_count",
+        "first_seen",
+        "last_seen",
+    )
+    list_filter = ("source_name", "resource", "reason_code")
+    search_fields = ("external_id", "reason_code", "fingerprint")
+    readonly_fields = (
+        "source_name",
+        "resource",
+        "external_id",
+        "payload",
+        "field",
+        "reason_code",
+        "reason",
+        "sync_run",
+        "first_seen",
+        "last_seen",
+        "occurrence_count",
+        "fingerprint",
     )
 
     def has_add_permission(self, request):
