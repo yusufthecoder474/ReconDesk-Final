@@ -94,7 +94,12 @@ claimed for it.
 
 ## ETL build time (for context, not a query benchmark)
 
-Seeding the 100k/100k/50k OLTP dataset took 53.67 s; building the
-warehouse from it (`build_warehouse`, 150,000 fact rows) took 62.36 s
-on the same machine. These are one-off load times, not query
-latencies.
+Seeding the 100k/100k/50k OLTP dataset took 53.67 s. Building the
+warehouse from it (`build_warehouse`, 150,000 fact rows) took
+**62.36 s before the covering indexes** (migration `0001` only) and
+**73.96 s after them** (migration `0002` applied — a full rebuild from
+empty warehouse tables on the same machine and dataset, re-measured
+4 December 2026). The +11.6 s (+18.6%) is the expected write cost of
+maintaining four more indexes on every bulk insert; it is a one-off
+load cost, traded against the 26–58% read speedups above. These are
+one-off load times, not query latencies.
